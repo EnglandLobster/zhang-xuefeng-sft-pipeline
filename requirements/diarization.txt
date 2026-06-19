@@ -1,0 +1,11 @@
+# Diarization (NeMo) venv — Stage 1 speaker diarization + host/caller role mapping.
+# Top-level packages only; exact pinned versions are in diarization.full.txt.
+# Install in its OWN venv (do NOT combine with the ASR / serving / training envs).
+nemo-toolkit
+nemo-curator
+torch
+torchaudio
+transformers
+omegaconf
+hydra-core
+lightning

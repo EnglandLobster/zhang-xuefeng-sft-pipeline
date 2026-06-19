@@ -1,0 +1,56 @@
+# --- secrets ---
+.env
+.env.*
+!.env.example
+
+# --- data products (NOT committed; the cleaned dataset lives on Hugging Face) ---
+# raw + intermediate audio / transcripts / manifests / datasets
+audio/
+*.mp3
+*.wav
+*.m4a
+*.flac
+transcripts/
+status/
+batches/
+manifests/
+out/
+logs/
+model_cache/
+groups/
+source_context/
+datasets/
+datasets_*/
+cleaning/*
+# keep the human-verified expert dictionary (config, not data)
+!cleaning/
+!cleaning/homophone_dict_final.json
+# data-product manifests
+*.tsv
+events.jsonl
+*.nohup.log
+*.pid
+*.done
+
+# --- model weights / checkpoints ---
+*.gguf
+*.nemo
+*.safetensors
+*.bin
+*.ckpt
+runs/
+adapters/
+
+# --- python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.ipynb_checkpoints/
+
+# --- os / editor ---
+.DS_Store
+*.swp
+.idea/
+.vscode/

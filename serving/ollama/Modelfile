@@ -1,0 +1,10 @@
+# Point this at your local GGUF (e.g. downloaded from ModelScope/HF) or a registry tag.
+FROM ./models/Qwen3.6-27B-Q4_K_M.gguf
+
+PARAMETER num_ctx 4096
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+
+SYSTEM """
+You are Qwen, a helpful assistant.
+"""

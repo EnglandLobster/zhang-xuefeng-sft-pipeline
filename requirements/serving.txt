@@ -1,0 +1,5 @@
+# LLM-serving venv (OPTIONAL) — self-hosted OpenAI-compatible judge for the cleaning stages.
+# Only needed if you self-host instead of pointing LLM_BASE_URL at a hosted API. See ../serving/.
+# Top-level packages only; exact pinned versions are in llm-serving-vllm.full.txt.
+# Install in its OWN venv (do NOT combine with the diarization / ASR / training envs).
+vllm

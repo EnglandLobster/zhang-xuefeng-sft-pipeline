@@ -1,0 +1,7 @@
+# ASR venv — Stage 2 role-aware ASR (also serves ASR over an OpenAI-compatible endpoint).
+# Top-level packages only; exact pinned versions are in asr-vllm.full.txt.
+# Install in its OWN venv (do NOT combine with the diarization / serving / training envs).
+vllm
+torch
+transformers
+accelerate

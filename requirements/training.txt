@@ -1,0 +1,10 @@
+# Training venv — LoRA fine-tune of the Qwen3.6-27B base (runs on the GPU training box). See ../train/.
+# Top-level packages only; install torch + CUDA wheels matched to your GPU box, then pin from your own freeze.
+# Install in its OWN venv (do NOT combine with the diarization / ASR / serving envs).
+transformers
+peft
+trl
+datasets
+accelerate
+bitsandbytes
+torch

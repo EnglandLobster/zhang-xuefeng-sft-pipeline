@@ -1,0 +1,41 @@
+Zhang Xuefeng SFT Data Pipeline
+Copyright 2026 The project contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+------------------------------------------------------------------------------
+Scope of this repository
+------------------------------------------------------------------------------
+This repository contains PIPELINE SOURCE CODE, CONFIGURATION, and DOCUMENTATION
+only. It does NOT contain:
+  - any raw or processed audio,
+  - any ASR transcripts derived from third-party recordings,
+  - the trained model weights / LoRA adapters,
+  - any API keys or credentials.
+
+The cleaned, anonymizable-at-source SFT dataset produced by this pipeline is
+published separately on the Hugging Face Hub:
+  https://huggingface.co/datasets/england-lobster/zhang-xuefeng-data
+
+------------------------------------------------------------------------------
+Third-party components (invoked, not redistributed)
+------------------------------------------------------------------------------
+This pipeline calls and is configured for the following third-party software
+and models, each under its own license:
+  - NVIDIA NeMo / NeMo Curator (speaker diarization)        — Apache-2.0
+  - vLLM (model serving)                                    — Apache-2.0
+  - Qwen3.6 models (Alibaba)                                — see model card
+  - FunASR / Qwen-ASR                                       — see model cards
+  - Hugging Face transformers / peft / trl / datasets       — Apache-2.0
+  - ffmpeg (audio extraction, invoked as a subprocess)      — LGPL/GPL
+
+------------------------------------------------------------------------------
+Responsible-use notice
+------------------------------------------------------------------------------
+This pipeline was built to fine-tune a digital-human / persona model that
+imitates the speaking STYLE of a real, identifiable public figure. Voice- and
+persona-cloning of real people carries legal and ethical obligations
+(personality / publicity rights, name & likeness, platform policy, and local
+law). You are responsible for obtaining any rights or consent required for your
+source material and your intended use, and for clearly disclosing synthetic /
+AI-generated output. See docs/data-policy.md.

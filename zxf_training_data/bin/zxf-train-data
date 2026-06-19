@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+ROOT = Path(os.environ.get("ZXF_DATA_ROOT", str(Path(__file__).resolve().parent.parent)))
+BIN = ROOT / "bin"
+PYTHON = Path(os.environ.get("ZXF_ASR_PYTHON", sys.executable))
+HF_HOME = Path(os.environ.get("HF_HOME", str(ROOT.parent / "model_cache" / "huggingface")))
+BUILD_MANIFEST = BIN / "build_role_asr_manifest.py"
+RUNNER = BIN / "run_role_asr.py"
+BUILD_DATASET = BIN / "build_training_messages.py"
+BUILD_CLEANING_JOBS = BIN / "build_cleaning_jobs.py"
+RUN_LLM_REVIEWS = BIN / "run_llm_reviews.py"
+BUILD_VOICE_JOBS = BIN / "build_voice_verification_jobs.py"
+RUN_VOICE_VERIFICATION = BIN / "run_voice_verification.py"
+APPLY_ROLE_CORRECTIONS = BIN / "apply_role_corrections.py"
+BUILD_TERM_JOBS = BIN / "build_term_correction_jobs.py"
+BUILD_TERM_REVIEW_SAMPLES = BIN / "build_term_review_samples.py"
+RUN_TERM_REVIEWS = BIN / "run_term_correction_reviews.py"
+APPLY_TERM_CORRECTIONS = BIN / "apply_term_corrections.py"
+BUILD_EPISODE_REVIEW_JOBS = BIN / "build_episode_review_jobs.py"
+APPLY_EPISODE_REVIEWS = BIN / "apply_episode_reviews.py"
+AUDIT_EPISODE_CONTEXT = BIN / "audit_episode_context.py"
+NEMO_PYTHON = Path(os.environ.get("ZXF_NEMO_PYTHON", sys.executable))
+
+
+def normalize_group_id(value: str) -> str:
+    if value.isdigit():
+        return f"group_{int(value):04d}"
+    if value.startswith("group_"):
+        return value
+    raise SystemExit(f"bad group id: {value}")
+
+
+def group_sort_key(group_id: str) -> int:
+    return int(group_id.rsplit("_", 1)[1])
+
+
+def manifest_path(group_id: str) -> Path:
+    return ROOT / "manifests" / f"{group_id}.jsonl"
+
+
+def transcript_dir(group_id: str) -> Path:
+    return ROOT / "transcripts" / group_id
+
+
+def status_done_path(group_id: str) -> Path:
+    return ROOT / "status" / f"{group_id}.done"
+
+
+def pid_path(group_id: str) -> Path:
+    return ROOT / f"{group_id}.pid"
+
+
+def log_path(group_id: str) -> Path:
+    return ROOT / f"{group_id}.nohup.log"
+
+
+def read_pid(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        return int(text) if text else None
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def running_group_pid(group_id: str) -> int | None:
+    pid = read_pid(pid_path(group_id))
+    if pid and is_pid_alive(pid):
+        return pid
+    return None
+
+
+def line_count(path: Path) -> int:
+    if not path.exists():
+        return 0
+    count = 0
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                count += 1
+    return count
+
+
+def manifest_groups() -> list[str]:
+    groups = []
+    for path in (ROOT / "manifests").glob("group_*.jsonl"):
+        groups.append(path.stem)
+    return sorted(groups, key=group_sort_key)
+
+
+def group_status(group_id: str) -> dict:
+    group_id = normalize_group_id(group_id)
+    total = line_count(manifest_path(group_id))
+    done = status_done_path(group_id).exists()
+    pid = running_group_pid(group_id)
+    group_jsonl = transcript_dir(group_id) / f"{group_id}.jsonl"
+    group_records = line_count(group_jsonl)
+    windows_dir = transcript_dir(group_id) / "windows"
+    window_records = sum(1 for _ in windows_dir.glob("*/*.json")) if windows_dir.exists() else 0
+    completed = max(group_records, window_records)
+    state = "done" if done else "running" if pid else "pending"
+    return {
+        "group_id": group_id,
+        "state": state,
+        "pid": pid,
+        "total_windows": total,
+        "completed_windows": completed,
+        "progress": completed / total if total else None,
+    }
+
+
+def print_table(rows: list[list[str]], headers: list[str]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, value in enumerate(row):
+            widths[i] = max(widths[i], len(str(value)))
+    print("  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))))
+    print("  ".join("-" * widths[i] for i in range(len(headers))))
+    for row in rows:
+        print("  ".join(str(row[i]).ljust(widths[i]) for i in range(len(headers))))
+
+
+def build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "HF_HOME": str(HF_HOME),
+            "TRANSFORMERS_CACHE": str(HF_HOME),
+            "HF_HUB_OFFLINE": "1",
+        }
+    )
+    return env
+
+
+def expand_groups(args) -> list[str]:
+    groups = manifest_groups()
+    if args.groups:
+        return [normalize_group_id(group) for group in args.groups]
+    if args.from_group and args.to_group:
+        start = group_sort_key(normalize_group_id(args.from_group))
+        end = group_sort_key(normalize_group_id(args.to_group))
+        if end < start:
+            raise SystemExit("--to must be >= --from")
+        return [f"group_{i:04d}" for i in range(start, end + 1)]
+    if args.next:
+        pending = []
+        for group_id in groups:
+            st = group_status(group_id)
+            if st["state"] == "pending":
+                pending.append(group_id)
+            if len(pending) >= args.next:
+                break
+        return pending
+    raise SystemExit("provide group ids, --from/--to, or --next")
+
+
+def runner_cmd(group_id: str, args) -> list[str]:
+    return [
+        str(PYTHON),
+        str(RUNNER),
+        "--root",
+        str(ROOT),
+        "--group",
+        group_id,
+        "--batch-windows",
+        str(args.batch_windows),
+        "--max-windows",
+        str(args.max_windows),
+        "--max-new-tokens",
+        str(args.max_new_tokens),
+        "--max-model-len",
+        str(args.max_model_len),
+        "--max-num-seqs",
+        str(max(args.max_num_seqs, args.batch_windows)),
+        "--gpu-memory-utilization",
+        str(args.gpu_memory_utilization),
+    ]
+
+
+def cmd_build_manifest(args) -> None:
+    cmd = [
+        sys.executable,
+        str(BUILD_MANIFEST),
+        "--out-root",
+        str(ROOT),
+        "--merge-gap",
+        str(args.merge_gap),
+        "--min-window-seconds",
+        str(args.min_window_seconds),
+        "--max-window-seconds",
+        str(args.max_window_seconds),
+        "--padding-seconds",
+        str(args.padding_seconds),
+    ]
+    if args.groups:
+        cmd.extend(["--groups", *args.groups])
+    subprocess.check_call(cmd)
+
+
+def cmd_manifest_status(args) -> None:
+    summary = ROOT / "manifests" / "summary.json"
+    if not summary.exists():
+        raise SystemExit(f"manifest summary not found: {summary}")
+    payload = json.loads(summary.read_text(encoding="utf-8"))
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def cmd_role_list(args) -> None:
+    rows = []
+    for group_id in manifest_groups():
+        st = group_status(group_id)
+        if args.state and st["state"] != args.state:
+            continue
+        pct = "-" if st["progress"] is None else f"{st['progress'] * 100:.1f}%"
+        rows.append([group_id, st["state"], pct, st["completed_windows"], st["total_windows"], st["pid"] or "-"])
+        if args.limit and len(rows) >= args.limit:
+            break
+    print_table(rows, ["group", "state", "progress", "done", "total", "pid"])
+
+
+def cmd_role_progress(args) -> None:
+    statuses = [group_status(group_id) for group_id in manifest_groups()]
+    done = sum(1 for st in statuses if st["state"] == "done")
+    running = [st for st in statuses if st["state"] == "running"]
+    pending = len(statuses) - done - len(running)
+    total_windows = sum(st["total_windows"] for st in statuses)
+    completed_windows = sum(st["completed_windows"] for st in statuses)
+    pct = completed_windows / total_windows * 100 if total_windows else 0.0
+    print(f"groups: done={done}, running={len(running)}, pending={pending}, total={len(statuses)}")
+    print(f"windows: done={completed_windows}, total={total_windows}, percent={pct:.1f}%")
+    for st in running:
+        rpct = "-" if st["progress"] is None else f"{st['progress'] * 100:.1f}%"
+        print(
+            f"running: {st['group_id']} pid={st['pid']} "
+            f"windows={st['completed_windows']}/{st['total_windows']} progress={rpct}"
+        )
+
+
+def cmd_role_status(args) -> None:
+    group_ids = [normalize_group_id(args.group)] if args.group else manifest_groups()
+    rows = []
+    for group_id in group_ids:
+        st = group_status(group_id)
+        pct = "-" if st["progress"] is None else f"{st['progress'] * 100:.1f}%"
+        rows.append([group_id, st["state"], pct, st["completed_windows"], st["total_windows"], st["pid"] or "-"])
+    print_table(rows, ["group", "state", "progress", "done", "total", "pid"])
+
+
+def start_group_background(group_id: str, args) -> int:
+    group_id = normalize_group_id(group_id)
+    if not manifest_path(group_id).exists():
+        raise SystemExit(f"manifest not found for {group_id}; run build-manifest first")
+    if status_done_path(group_id).exists() and not args.force:
+        raise SystemExit(f"{group_id} is already done. Use --force to rerun.")
+    existing = running_group_pid(group_id)
+    if existing:
+        raise SystemExit(f"{group_id} is already running: pid={existing}")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    log = log_path(group_id).open("ab")
+    proc = subprocess.Popen(
+        runner_cmd(group_id, args),
+        cwd=str(ROOT),
+        env=build_env(),
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    pid_path(group_id).write_text(str(proc.pid), encoding="utf-8")
+    print(f"started role ASR {group_id}: pid={proc.pid}")
+    print(f"log: {log_path(group_id)}")
+    print(f"out: {transcript_dir(group_id)}")
+    return proc.pid
+
+
+def cmd_role_run(args) -> None:
+    group_ids = expand_groups(args)
+    if not group_ids:
+        raise SystemExit("no groups to run")
+    if len(group_ids) == 1:
+        group_id = group_ids[0]
+        if args.foreground:
+            if status_done_path(group_id).exists() and not args.force:
+                raise SystemExit(f"{group_id} is already done. Use --force to rerun.")
+            subprocess.check_call(runner_cmd(group_id, args), cwd=str(ROOT), env=build_env())
+            return
+        start_group_background(group_id, args)
+        return
+
+    if args.foreground:
+        for group_id in group_ids:
+            if status_done_path(group_id).exists() and not args.force:
+                print(f"skip done {group_id}")
+                continue
+            print(f"running role ASR {group_id}")
+            subprocess.check_call(runner_cmd(group_id, args), cwd=str(ROOT), env=build_env())
+        return
+
+    batch_id = datetime.now().strftime("role_batch_%Y%m%d_%H%M%S")
+    batch_path = ROOT / "batches" / f"{batch_id}.json"
+    batch_log = ROOT / "batches" / f"{batch_id}.log"
+    batch_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {key: value for key, value in vars(args).items() if key not in {"func"}}
+    payload["groups"] = group_ids
+    payload["batch_id"] = batch_id
+    batch_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    log = batch_log.open("ab")
+    proc = subprocess.Popen(
+        [sys.executable, __file__, "_worker", str(batch_path)],
+        cwd=str(ROOT),
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    (ROOT / "batches" / f"{batch_id}.pid").write_text(str(proc.pid), encoding="utf-8")
+    print(f"started {batch_id}: pid={proc.pid}")
+    print(f"groups: {', '.join(group_ids)}")
+    print(f"log: {batch_log}")
+
+
+def cmd_worker(args) -> None:
+    payload = json.loads(Path(args.batch_json).read_text(encoding="utf-8"))
+    ns = argparse.Namespace(**payload)
+    for group_id in payload["groups"]:
+        if status_done_path(group_id).exists() and not payload.get("force"):
+            print(f"[{datetime.now().isoformat()}] skip done {group_id}", flush=True)
+            continue
+        print(f"[{datetime.now().isoformat()}] start role ASR {group_id}", flush=True)
+        proc = subprocess.Popen(
+            runner_cmd(group_id, ns),
+            cwd=str(ROOT),
+            env=build_env(),
+            start_new_session=True,
+        )
+        pid_path(group_id).write_text(str(proc.pid), encoding="utf-8")
+        rc = proc.wait()
+        try:
+            pid_path(group_id).unlink()
+        except FileNotFoundError:
+            pass
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, runner_cmd(group_id, ns))
+        print(f"[{datetime.now().isoformat()}] done role ASR {group_id}", flush=True)
+
+
+def cmd_role_tail(args) -> None:
+    group_id = normalize_group_id(args.group)
+    path = transcript_dir(group_id) / "events.jsonl"
+    if not path.exists():
+        path = log_path(group_id)
+    cmd = ["tail", "-n", str(args.lines)]
+    if args.follow:
+        cmd.append("-f")
+    cmd.append(str(path))
+    subprocess.call(cmd)
+
+
+def cmd_role_stop(args) -> None:
+    group_id = normalize_group_id(args.group)
+    pid = running_group_pid(group_id)
+    if not pid:
+        print(f"{group_id} is not running")
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        os.kill(pid, signal.SIGTERM)
+    print(f"sent SIGTERM to role ASR {group_id}: pid={pid}")
+    time.sleep(2)
+    if is_pid_alive(pid):
+        print("still alive; use kill manually only after checking the log")
+    else:
+        print("stopped")
+
+
+def cmd_build_dataset(args) -> None:
+    statuses = [group_status(group_id) for group_id in manifest_groups()]
+    incomplete = [st for st in statuses if st["state"] != "done"]
+    if incomplete and not args.allow_incomplete:
+        raise SystemExit(
+            "role-ASR is incomplete; refusing to build final dataset. "
+            f"done={len(statuses) - len(incomplete)}/{len(statuses)}. "
+            "Use --allow-incomplete only for smoke/debug output."
+        )
+    cmd = [
+        sys.executable,
+        str(BUILD_DATASET),
+        "--root",
+        str(ROOT),
+    ]
+    if args.synthetic_questions:
+        cmd.extend(["--synthetic-questions", str(args.synthetic_questions)])
+    if args.no_monologue_completion:
+        cmd.append("--no-monologue-completion")
+    subprocess.check_call(cmd)
+
+
+def cmd_build_cleaning_jobs(args) -> None:
+    cmd = [
+        sys.executable,
+        str(BUILD_CLEANING_JOBS),
+        "--root",
+        str(ROOT),
+        "--review-confidence",
+        str(args.review_confidence),
+        "--review-ratio",
+        str(args.review_ratio),
+        "--role-cue-threshold",
+        str(args.role_cue_threshold),
+    ]
+    subprocess.check_call(cmd)
+
+
+def cmd_llm_review(args) -> None:
+    cmd = [
+        sys.executable,
+        str(RUN_LLM_REVIEWS),
+        "--root",
+        str(ROOT),
+    ]
+    if args.max_jobs:
+        cmd.extend(["--max-jobs", str(args.max_jobs)])
+    if args.concurrency:
+        cmd.extend(["--concurrency", str(args.concurrency)])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.response_format_json:
+        cmd.append("--response-format-json")
+    subprocess.check_call(cmd)
+
+
+def cmd_build_voice_jobs(args) -> None:
+    cmd = [
+        sys.executable,
+        str(BUILD_VOICE_JOBS),
+        "--root",
+        str(ROOT),
+        "--max-anchors",
+        str(args.max_anchors),
+        "--targets-per-role",
+        str(args.targets_per_role),
+    ]
+    subprocess.check_call(cmd)
+
+
+def cmd_voice_review(args) -> None:
+    python = Path(args.python) if args.python else NEMO_PYTHON
+    if not python.exists():
+        raise SystemExit(f"voice review python not found: {python}")
+    cmd = [
+        str(python),
+        str(RUN_VOICE_VERIFICATION),
+        "--root",
+        str(ROOT),
+    ]
+    if args.max_jobs:
+        cmd.extend(["--max-jobs", str(args.max_jobs)])
+    subprocess.check_call(cmd)
+
+
+def cmd_apply_corrections(args) -> None:
+    cmd = [
+        sys.executable,
+        str(APPLY_ROLE_CORRECTIONS),
+        "--root",
+        str(ROOT),
+        "--min-llm-confidence",
+        str(args.min_llm_confidence),
+        "--min-voice-confidence",
+        str(args.min_voice_confidence),
+    ]
+    if args.voice_results:
+        cmd.extend(["--voice-results", str(args.voice_results)])
+    if args.allow_unreviewed_keep:
+        cmd.append("--allow-unreviewed-keep")
+    subprocess.check_call(cmd)
+
+
+def cmd_build_term_jobs(args) -> None:
+    cmd = [
+        sys.executable,
+        str(BUILD_TERM_JOBS),
+        "--root",
+        str(ROOT),
+    ]
+    if args.max_jobs:
+        cmd.extend(["--max-jobs", str(args.max_jobs)])
+    if args.exclude_numeric_aliases:
+        cmd.append("--exclude-numeric-aliases")
+    if args.require_education_context:
+        cmd.append("--require-education-context")
+    subprocess.check_call(cmd)
+
+
+def cmd_build_term_review_samples(args) -> None:
+    cmd = [
+        sys.executable,
+        str(BUILD_TERM_REVIEW_SAMPLES),
+        "--root",
+        str(ROOT),
+        "--random-size",
+        str(args.random_size),
+        "--targeted-size",
+        str(args.targeted_size),
+        "--seed",
+        str(args.seed),
+    ]
+    subprocess.check_call(cmd)
+
+
+def cmd_term_review(args) -> None:
+    cmd = [
+        sys.executable,
+        str(RUN_TERM_REVIEWS),
+        "--root",
+        str(ROOT),
+    ]
+    if args.max_jobs:
+        cmd.extend(["--max-jobs", str(args.max_jobs)])
+    if args.concurrency:
+        cmd.extend(["--concurrency", str(args.concurrency)])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.response_format_json:
+        cmd.append("--response-format-json")
+    subprocess.check_call(cmd)
+
+
+def cmd_apply_term_corrections(args) -> None:
+    cmd = [
+        sys.executable,
+        str(APPLY_TERM_CORRECTIONS),
+        "--root",
+        str(ROOT),
+        "--min-confidence",
+        str(args.min_confidence),
+        "--min-correction-confidence",
+        str(args.min_correction_confidence),
+        "--max-change-ratio",
+        str(args.max_change_ratio),
+        "--max-abs-char-delta",
+        str(args.max_abs_char_delta),
+    ]
+    subprocess.check_call(cmd)
+
+
+def cmd_build_clean_dataset(args) -> None:
+    clean_root = ROOT / "cleaning" / "transcripts_cleaned"
+    if not clean_root.exists():
+        raise SystemExit(f"cleaned transcripts not found: {clean_root}; run apply-corrections first")
+    out_dir = ROOT / "datasets_clean"
+    cmd = [
+        sys.executable,
+        str(BUILD_DATASET),
+        "--root",
+        str(ROOT),
+        "--transcript-root",
+        str(clean_root),
+        "--out-dir",
+        str(out_dir),
+        "--allowed-source",
+        "role_reasr_cleaned",
+    ]
+    if args.synthetic_questions:
+        cmd.extend(["--synthetic-questions", str(args.synthetic_questions)])
+    if args.no_monologue_completion:
+        cmd.append("--no-monologue-completion")
+    subprocess.check_call(cmd)
+
+
+def cmd_build_term_dataset(args) -> None:
+    clean_root = ROOT / "cleaning" / "transcripts_term_corrected"
+    if not clean_root.exists():
+        raise SystemExit(f"term-corrected transcripts not found: {clean_root}; run apply-term-corrections first")
+    out_dir = ROOT / "datasets_clean_terms"
+    cmd = [
+        sys.executable,
+        str(BUILD_DATASET),
+        "--root",
+        str(ROOT),
+        "--transcript-root",
+        str(clean_root),
+        "--out-dir",
+        str(out_dir),
+        "--allowed-source",
+        "role_reasr_cleaned_terms",
+    ]
+    if args.synthetic_questions:
+        cmd.extend(["--synthetic-questions", str(args.synthetic_questions)])
+    if args.no_monologue_completion:
+        cmd.append("--no-monologue-completion")
+    subprocess.check_call(cmd)
+
+
+def cmd_audit_episode_context(args) -> None:
+    cmd = [
+        sys.executable,
+        str(AUDIT_EPISODE_CONTEXT),
+        "--root",
+        str(ROOT),
+    ]
+    if args.dataset_dir:
+        cmd.extend(["--dataset-dir", str(args.dataset_dir)])
+    if args.source_context:
+        cmd.extend(["--source-context", str(args.source_context)])
+    if args.out_dir:
+        cmd.extend(["--out-dir", str(args.out_dir)])
+    subprocess.check_call(cmd)
+
+
+def cmd_build_episode_jobs(args) -> None:
+    cmd = [
+        sys.executable,
+        str(BUILD_EPISODE_REVIEW_JOBS),
+        "--root",
+        str(ROOT),
+    ]
+    subprocess.check_call(cmd)
+
+
+def cmd_build_term_episode_jobs(args) -> None:
+    episodes_path = ROOT / "datasets_clean_terms" / "episodes.jsonl"
+    out_path = ROOT / "cleaning" / "term_episode_review_jobs.jsonl"
+    cmd = [
+        sys.executable,
+        str(BUILD_EPISODE_REVIEW_JOBS),
+        "--root",
+        str(ROOT),
+        "--episodes",
+        str(episodes_path),
+        "--out",
+        str(out_path),
+    ]
+    subprocess.check_call(cmd)
+
+
+def cmd_episode_review(args) -> None:
+    cmd = [
+        sys.executable,
+        str(RUN_LLM_REVIEWS),
+        "--root",
+        str(ROOT),
+        "--task",
+        "episode",
+    ]
+    if args.max_jobs:
+        cmd.extend(["--max-jobs", str(args.max_jobs)])
+    if args.concurrency:
+        cmd.extend(["--concurrency", str(args.concurrency)])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.response_format_json:
+        cmd.append("--response-format-json")
+    subprocess.check_call(cmd)
+
+
+def cmd_term_episode_review(args) -> None:
+    cmd = [
+        sys.executable,
+        str(RUN_LLM_REVIEWS),
+        "--root",
+        str(ROOT),
+        "--task",
+        "episode",
+        "--jobs",
+        str(ROOT / "cleaning" / "term_episode_review_jobs.jsonl"),
+        "--out",
+        str(ROOT / "cleaning" / "term_episode_llm_reviews.jsonl"),
+        "--failed",
+        str(ROOT / "cleaning" / "term_episode_llm_failed.jsonl"),
+    ]
+    if args.max_jobs:
+        cmd.extend(["--max-jobs", str(args.max_jobs)])
+    if args.concurrency:
+        cmd.extend(["--concurrency", str(args.concurrency)])
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.response_format_json:
+        cmd.append("--response-format-json")
+    subprocess.check_call(cmd)
+
+
+def cmd_apply_episode_reviews(args) -> None:
+    cmd = [
+        sys.executable,
+        str(APPLY_EPISODE_REVIEWS),
+        "--root",
+        str(ROOT),
+        "--min-confidence",
+        str(args.min_confidence),
+    ]
+    if args.allow_unreviewed_keep:
+        cmd.append("--allow-unreviewed-keep")
+    subprocess.check_call(cmd)
+
+
+def cmd_apply_term_episode_reviews(args) -> None:
+    reviews = args.reviews or ROOT / "cleaning" / "episode_llm_reviews.jsonl"
+    cmd = [
+        sys.executable,
+        str(APPLY_EPISODE_REVIEWS),
+        "--root",
+        str(ROOT),
+        "--messages",
+        str(ROOT / "datasets_clean_terms" / "all_messages.jsonl"),
+        "--reviews",
+        str(reviews),
+        "--out-dir",
+        str(args.out_dir or ROOT / "datasets_final_terms"),
+        "--min-confidence",
+        str(args.min_confidence),
+    ]
+    if args.allow_unreviewed_keep:
+        cmd.append("--allow-unreviewed-keep")
+    subprocess.check_call(cmd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="zxf-train-data", description="Build role-aware ASR and SFT data for ZXF.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("build-manifest", help="Build role-ASR manifests from diarization output.")
+    p.add_argument("groups", nargs="*")
+    p.add_argument("--merge-gap", type=float, default=1.0)
+    p.add_argument("--min-window-seconds", type=float, default=2.0)
+    p.add_argument("--max-window-seconds", type=float, default=60.0)
+    p.add_argument("--padding-seconds", type=float, default=0.3)
+    p.set_defaults(func=cmd_build_manifest)
+
+    p = sub.add_parser("manifest-status", help="Show role-ASR manifest summary.")
+    p.set_defaults(func=cmd_manifest_status)
+
+    p = sub.add_parser("role-list", help="List role-ASR groups.")
+    p.add_argument("--state", choices=["pending", "running", "done"])
+    p.add_argument("--limit", type=int)
+    p.set_defaults(func=cmd_role_list)
+
+    p = sub.add_parser("role-status", help="Show role-ASR status.")
+    p.add_argument("group", nargs="?")
+    p.set_defaults(func=cmd_role_status)
+
+    p = sub.add_parser("role-progress", help="Show global role-ASR progress.")
+    p.set_defaults(func=cmd_role_progress)
+
+    p = sub.add_parser("role-run", help="Run role-ASR group jobs.")
+    p.add_argument("groups", nargs="*")
+    p.add_argument("--from", dest="from_group")
+    p.add_argument("--to", dest="to_group")
+    p.add_argument("--next", type=int)
+    p.add_argument("--batch-windows", type=int, default=6)
+    p.add_argument("--max-windows", type=int, default=0)
+    p.add_argument("--max-new-tokens", type=int, default=1024)
+    p.add_argument("--max-model-len", type=int, default=4096)
+    p.add_argument("--max-num-seqs", type=int, default=6)
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.92)
+    p.add_argument("--foreground", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_role_run)
+
+    p = sub.add_parser("role-tail", help="Tail role-ASR logs.")
+    p.add_argument("group")
+    p.add_argument("-n", "--lines", type=int, default=30)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.set_defaults(func=cmd_role_tail)
+
+    p = sub.add_parser("role-stop", help="Stop one role-ASR group.")
+    p.add_argument("group")
+    p.set_defaults(func=cmd_role_stop)
+
+    p = sub.add_parser("build-dataset", help="Build episodes and train/valid/test messages from role-ASR.")
+    p.add_argument("--synthetic-questions", type=Path)
+    p.add_argument("--no-monologue-completion", action="store_true")
+    p.add_argument("--allow-incomplete", action="store_true", help="Allow building from partial role-ASR output for smoke/debug.")
+    p.set_defaults(func=cmd_build_dataset)
+
+    p = sub.add_parser("build-cleaning-jobs", help="Build LLM review jobs for suspicious role sessions.")
+    p.add_argument("--review-confidence", type=float, default=0.85)
+    p.add_argument("--review-ratio", type=float, default=2.0)
+    p.add_argument("--role-cue-threshold", type=int, default=3)
+    p.set_defaults(func=cmd_build_cleaning_jobs)
+
+    p = sub.add_parser("llm-review", help="Run OpenAI-compatible LLM reviews for role cleaning jobs.")
+    p.add_argument("--max-jobs", type=int, default=0)
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--response-format-json", action="store_true")
+    p.set_defaults(func=cmd_llm_review)
+
+    p = sub.add_parser("build-voice-jobs", help="Build speaker verification jobs for suspicious role sessions.")
+    p.add_argument("--max-anchors", type=int, default=256)
+    p.add_argument("--targets-per-role", type=int, default=4)
+    p.set_defaults(func=cmd_build_voice_jobs)
+
+    p = sub.add_parser("voice-review", help="Run NeMo speaker verification for suspicious role sessions.")
+    p.add_argument("--python", help=f"Python with NeMo installed; default {NEMO_PYTHON}")
+    p.add_argument("--max-jobs", type=int, default=0)
+    p.set_defaults(func=cmd_voice_review)
+
+    p = sub.add_parser("apply-corrections", help="Apply LLM/voice role corrections and build cleaned transcripts.")
+    p.add_argument("--voice-results", type=Path)
+    p.add_argument("--min-llm-confidence", type=float, default=0.8)
+    p.add_argument("--min-voice-confidence", type=float, default=0.75)
+    p.add_argument("--allow-unreviewed-keep", action="store_true")
+    p.set_defaults(func=cmd_apply_corrections)
+
+    p = sub.add_parser("build-term-jobs", help="Build LLM jobs for conservative ASR term correction.")
+    p.add_argument("--max-jobs", type=int, default=0)
+    p.add_argument("--exclude-numeric-aliases", action="store_true", help="Skip 九八五/二幺幺 style numeric aliases.")
+    p.add_argument("--require-education-context", action="store_true")
+    p.set_defaults(func=cmd_build_term_jobs)
+
+    p = sub.add_parser("build-term-review-samples", help="Build deterministic sample packs for ASR term discovery review.")
+    p.add_argument("--random-size", type=int, default=120)
+    p.add_argument("--targeted-size", type=int, default=180)
+    p.add_argument("--seed", type=int, default=4100)
+    p.set_defaults(func=cmd_build_term_review_samples)
+
+    p = sub.add_parser("term-review", help="Run OpenAI-compatible LLM reviews for term correction jobs.")
+    p.add_argument("--max-jobs", type=int, default=0)
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--response-format-json", action="store_true")
+    p.set_defaults(func=cmd_term_review)
+
+    p = sub.add_parser("apply-term-corrections", help="Apply reviewed term corrections to cleaned transcripts.")
+    p.add_argument("--min-confidence", type=float, default=0.85)
+    p.add_argument("--min-correction-confidence", type=float, default=0.85)
+    p.add_argument("--max-change-ratio", type=float, default=0.18)
+    p.add_argument("--max-abs-char-delta", type=int, default=24)
+    p.set_defaults(func=cmd_apply_term_corrections)
+
+    p = sub.add_parser("build-clean-dataset", help="Build training files from cleaned transcripts.")
+    p.add_argument("--synthetic-questions", type=Path)
+    p.add_argument("--no-monologue-completion", action="store_true")
+    p.set_defaults(func=cmd_build_clean_dataset)
+
+    p = sub.add_parser("build-term-dataset", help="Build training files from term-corrected cleaned transcripts.")
+    p.add_argument("--synthetic-questions", type=Path)
+    p.add_argument("--no-monologue-completion", action="store_true")
+    p.set_defaults(func=cmd_build_term_dataset)
+
+    p = sub.add_parser("audit-episode-context", help="Audit QA/monologue episodes against source-video context.")
+    p.add_argument("--dataset-dir", type=Path)
+    p.add_argument("--source-context", type=Path)
+    p.add_argument("--out-dir", type=Path)
+    p.set_defaults(func=cmd_audit_episode_context)
+
+    p = sub.add_parser("build-episode-jobs", help="Build LLM review jobs for cleaned QA/monologue episodes.")
+    p.set_defaults(func=cmd_build_episode_jobs)
+
+    p = sub.add_parser("build-term-episode-jobs", help="Build LLM episode review jobs from term-corrected dataset.")
+    p.set_defaults(func=cmd_build_term_episode_jobs)
+
+    p = sub.add_parser("episode-review", help="Run OpenAI-compatible LLM reviews for cleaned episodes.")
+    p.add_argument("--max-jobs", type=int, default=0)
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--response-format-json", action="store_true")
+    p.set_defaults(func=cmd_episode_review)
+
+    p = sub.add_parser("term-episode-review", help="Run episode reviews for term-corrected dataset.")
+    p.add_argument("--max-jobs", type=int, default=0)
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--response-format-json", action="store_true")
+    p.set_defaults(func=cmd_term_episode_review)
+
+    p = sub.add_parser("apply-episode-reviews", help="Apply episode LLM reviews and build final datasets.")
+    p.add_argument("--min-confidence", type=float, default=0.8)
+    p.add_argument("--allow-unreviewed-keep", action="store_true")
+    p.set_defaults(func=cmd_apply_episode_reviews)
+
+    p = sub.add_parser("apply-term-episode-reviews", help="Build final term-corrected datasets from term messages and episode reviews.")
+    p.add_argument("--reviews", type=Path, help="Defaults to existing episode_llm_reviews.jsonl; pass term_episode_llm_reviews.jsonl after re-review.")
+    p.add_argument("--out-dir", type=Path)
+    p.add_argument("--min-confidence", type=float, default=0.8)
+    p.add_argument("--allow-unreviewed-keep", action="store_true")
+    p.set_defaults(func=cmd_apply_term_episode_reviews)
+
+    p = sub.add_parser("_worker")
+    p.add_argument("batch_json")
+    p.set_defaults(func=cmd_worker)
+    return parser
+
+
+def main() -> None:
+    for path in [
+        BUILD_MANIFEST,
+        RUNNER,
+        BUILD_DATASET,
+        BUILD_CLEANING_JOBS,
+        RUN_LLM_REVIEWS,
+        BUILD_VOICE_JOBS,
+        RUN_VOICE_VERIFICATION,
+        APPLY_ROLE_CORRECTIONS,
+        BUILD_TERM_JOBS,
+        BUILD_TERM_REVIEW_SAMPLES,
+        RUN_TERM_REVIEWS,
+        APPLY_TERM_CORRECTIONS,
+        BUILD_EPISODE_REVIEW_JOBS,
+        APPLY_EPISODE_REVIEWS,
+        AUDIT_EPISODE_CONTEXT,
+    ]:
+        if not path.exists():
+            raise SystemExit(f"required script not found: {path}")
+    if not PYTHON.exists():
+        raise SystemExit(f"python not found: {PYTHON}")
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

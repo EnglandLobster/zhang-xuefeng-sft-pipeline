@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="${ZXF_NEMO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PY="${ZXF_NEMO_PYTHON:-python3}"
+
+cmd="${1:-}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$cmd" in
+  env)
+    "$PY" - <<'PY'
+import importlib.metadata as m
+import torch
+for name in ["torch", "torchaudio", "nemo-curator", "nemo-toolkit", "transformers"]:
+    print(name, m.version(name))
+print("torch_cuda", torch.version.cuda, "available", torch.cuda.is_available())
+PY
+    ;;
+  manifest)
+    "$PY" "$ROOT/bin/make_manifest.py" "$@"
+    ;;
+  run-stream)
+    "$PY" "$ROOT/bin/run_sortformer_rttm.py" --out-dir "$ROOT/out/sortformer_stream_$(date +%Y%m%d_%H%M%S)" "$@"
+    ;;
+  run-separate)
+    "$PY" "$ROOT/bin/run_sortformer_separation.py" --out-dir "$ROOT/out/sortformer_separate_$(date +%Y%m%d_%H%M%S)" "$@"
+    ;;
+  run-cluster)
+    "$PY" "$ROOT/bin/run_clustering_diarizer.py" --out-dir "$ROOT/out/clustering_$(date +%Y%m%d_%H%M%S)" "$@"
+    ;;
+  roles)
+    "$PY" "$ROOT/bin/assign_host_caller.py" "$@"
+    ;;
+  full)
+    "$ROOT/bin/run_full_host_caller.sh" "$@"
+    ;;
+  resume-windowed)
+    "$ROOT/bin/resume_full_host_caller_windowed.sh" "$@"
+    ;;
+  *)
+    cat <<'EOF'
+usage: zxf-diar <command> [args]
+
+commands:
+  env
+  manifest --group N [--limit N] [--max-duration-sec SEC]
+  run-stream --manifest PATH [--limit N]
+  run-separate --manifest PATH [--limit N]
+  run-cluster --manifest PATH
+  roles --segments PATH --out PATH
+  full [RUN_ID]
+  resume-windowed [RUN_ID] [FROM_INDEX]
+EOF
+    exit 2
+    ;;
+esac
